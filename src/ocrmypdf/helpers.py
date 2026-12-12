@@ -9,6 +9,7 @@ import logging
 import multiprocessing
 import os
 import shutil
+import tempfile
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
@@ -226,28 +227,42 @@ def is_file_writable(test_file: os.PathLike) -> bool:
     We intend to write to the output file if and only if we succeed and
     can replace it atomically. Before doing the OCR work, make sure
     the location is writable.
+
+    Nothing is created or removed at ``test_file`` itself, since that would
+    free the name for another user to claim while OCR runs.
     """
     try:
         p = Path(test_file)
         if p.is_symlink():
-            p = p.resolve(strict=False)
-
-        # p.is_file() throws an exception in some cases
-        if p.exists() and (p.is_file() or p.samefile(os.devnull)):
-            return os.access(
+            # Raises on a symlink loop; a symlink is otherwise replaced, not
+            # followed, when the output is published.
+            p.resolve(strict=False)
+        elif p.exists():
+            # p.is_file() throws an exception in some cases
+            if not p.is_file():
+                # Devices such as os.devnull are written in place
+                return not p.is_dir() and os.access(
+                    os.fspath(p),
+                    os.W_OK,
+                    effective_ids=(os.access in os.supports_effective_ids),
+                )
+            if not os.access(
                 os.fspath(p),
                 os.W_OK,
                 effective_ids=(os.access in os.supports_effective_ids),
-            )
+            ):
+                return False
 
         try:
-            fp = p.open('wb')
+            fd, probe = tempfile.mkstemp(
+                prefix='.ocrmypdf-', suffix='.tmp', dir=p.absolute().parent
+            )
         except OSError:
             return False
         else:
-            fp.close()
+            os.close(fd)
             with suppress(OSError):
-                p.unlink()
+                os.unlink(probe)
         return True
     except (OSError, RuntimeError) as e:
         log.debug(e)

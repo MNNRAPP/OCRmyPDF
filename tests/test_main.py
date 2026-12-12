@@ -869,7 +869,9 @@ def test_output_is_symlink(resources, outdir):
         'tests/plugins/tesseract_noop.py',
     )
     assert exitcode == ExitCode.ok
-    assert (outdir / 'out.pdf').stat().st_size > 0, 'target file not created'
+    assert not sym.is_symlink(), 'symlink was followed instead of replaced'
+    assert sym.stat().st_size > 0, 'output file not created'
+    assert not (outdir / 'out.pdf').exists(), 'symlink target was written'
 
 
 def test_livecycle(resources, no_outpdf, caplog):

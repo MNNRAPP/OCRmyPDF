@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import secrets
+import stat
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
@@ -30,6 +32,7 @@ from ocrmypdf.exceptions import (
     DpiError,
     EncryptedPdfError,
     InputFileError,
+    OutputFileAccessError,
     PriorOcrFoundError,
     TaggedPDFError,
     UnsupportedImageFormatError,
@@ -1112,8 +1115,67 @@ def copy_final(
             with suppress(AttributeError):
                 output_stream.flush()
         else:
-            # At this point we overwrite the output_file specified by the user
-            # use copyfileobj because then we use open() to create the file and
-            # get the appropriate umask, ownership, etc.
-            with open(output_file, 'w+b') as output_stream:
-                copyfileobj(input_stream, output_stream)
+            _publish_output_file(input_stream, Path(output_file))
+
+
+_O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_O_BINARY = getattr(os, 'O_BINARY', 0)
+
+
+def _publish_output_file(input_stream: BinaryIO, output_file: Path) -> None:
+    """Write input_stream to output_file without writing through a link there.
+
+    Another user who can create names in the output directory may plant a
+    symlink or hard link at output_file while OCR runs. A regular file,
+    symlink or missing entry is therefore replaced atomically by a new file
+    created in the same directory, which never follows the old entry.
+    Devices and FIFOs cannot be replaced, so they are opened without following
+    symlinks and must still be the object that was looked up.
+    """
+    if os.fspath(output_file) == os.devnull:
+        with open(os.devnull, 'wb') as output_stream:
+            copyfileobj(input_stream, output_stream)
+        return
+
+    try:
+        st = os.lstat(output_file)
+    except FileNotFoundError:
+        st = None
+    if (
+        st is not None
+        and _O_NOFOLLOW
+        and not stat.S_ISREG(st.st_mode)
+        and not stat.S_ISLNK(st.st_mode)
+        and not stat.S_ISDIR(st.st_mode)
+    ):
+        fd = os.open(
+            output_file, os.O_WRONLY | _O_NOFOLLOW | getattr(os, 'O_NOCTTY', 0)
+        )
+        with open(fd, 'wb') as output_stream:
+            opened = os.fstat(output_stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                raise OutputFileAccessError(
+                    f"Output file {output_file} was replaced while processing"
+                )
+            copyfileobj(input_stream, output_stream)
+        return
+
+    # Mode 0o666 lets open() apply the umask, as for any newly created file.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY
+    for _ in range(100):
+        tmp = output_file.absolute().parent / f'.ocrmypdf-{secrets.token_hex(8)}.tmp'
+        try:
+            fd = os.open(tmp, flags, 0o666)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"Could not create a temporary file beside {output_file}")
+    try:
+        with open(fd, 'wb') as output_stream:
+            copyfileobj(input_stream, output_stream)
+        os.replace(tmp, output_file)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise

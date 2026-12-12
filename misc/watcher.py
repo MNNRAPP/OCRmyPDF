@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import stat
 import sys
+import tempfile
 import time
 from datetime import datetime
 from enum import Enum
@@ -60,18 +63,95 @@ def get_output_path(root: Path, basename: str, output_dir_year_month: bool) -> P
     return output_path
 
 
+class InputFile:
+    """A regular file inside the input directory, opened without following links.
+
+    Anyone who can write to the input directory controls what appears there,
+    so every read goes through the file descriptor opened here rather than
+    through the path, which could be replaced by a symlink at any time.
+    """
+
+    def __init__(self, input_dir: Path, file_path: Path):  # noqa: D107
+        self.path = file_path
+        self.name = file_path.name
+        self.fd = -1
+        self.dir_fd = -1
+        try:
+            relative = file_path.relative_to(input_dir)
+        except ValueError as e:
+            raise PermissionError(f"{file_path} is not inside {input_dir}") from e
+        if not relative.parts or '..' in relative.parts:
+            raise PermissionError(f"{file_path} is not inside {input_dir}")
+        try:
+            self.dir_fd = os.open(
+                input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            )
+            for part in relative.parts[:-1]:
+                parent_fd = os.open(
+                    part,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=self.dir_fd,
+                )
+                os.close(self.dir_fd)
+                self.dir_fd = parent_fd
+            # O_NONBLOCK keeps a FIFO from stalling the watcher; it has no
+            # effect on regular files.
+            self.fd = os.open(
+                file_path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
+            st = os.fstat(self.fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"{file_path} is not a regular file")
+            if st.st_nlink != 1:
+                raise PermissionError(f"{file_path} has other hard links")
+            self.identity = (st.st_dev, st.st_ino)
+            self.verify()
+        except BaseException:
+            self.close()
+            raise
+
+    def verify(self) -> None:
+        """Refuse if the name in the input directory is no longer this file."""
+        st = os.stat(self.name, dir_fd=self.dir_fd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != self.identity or not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"{self.path} was replaced")
+
+    def copy_to(self, dest: Path) -> None:
+        offset = 0
+        with open(dest, 'wb') as out:
+            while chunk := os.pread(self.fd, 1024 * 1024, offset):
+                out.write(chunk)
+                offset += len(chunk)
+
+    def unlink(self) -> None:
+        self.verify()
+        os.unlink(self.name, dir_fd=self.dir_fd)
+
+    def close(self) -> None:
+        for fd in (self.fd, self.dir_fd):
+            if fd >= 0:
+                os.close(fd)
+        self.fd = self.dir_fd = -1
+
+
 def wait_for_file_ready(
-    file_path: Path, poll_new_file_seconds: int, retries_loading_file: int
+    input_file: InputFile,
+    snapshot: Path,
+    poll_new_file_seconds: int,
+    retries_loading_file: int,
 ):
     # This loop waits to make sure that the file is completely loaded on
     # disk before attempting to read. Docker sometimes will publish the
     # watchdog event before the file is actually fully on disk, causing
     # pikepdf to fail.
 
+    file_path = input_file.path
     tries = retries_loading_file + 1
     while tries:
         try:
-            with pikepdf.Pdf.open(file_path) as pdf:
+            input_file.copy_to(snapshot)
+            with pikepdf.Pdf.open(snapshot) as pdf:
                 log.debug(f"{file_path} ready with {pdf.pages} pages")
                 return True
         except (FileNotFoundError, OSError) as e:
@@ -91,6 +171,7 @@ def wait_for_file_ready(
 def execute_ocrmypdf(
     *,
     file_path: Path,
+    input_dir: Path | None = None,
     archive_dir: Path,
     output_dir: Path,
     ocrmypdf_kwargs: dict[str, Any],
@@ -100,13 +181,54 @@ def execute_ocrmypdf(
     retries_loading_file: int,
     output_dir_year_month: bool,
 ):
-    output_path = get_output_path(output_dir, file_path.name, output_dir_year_month)
-
     log.info("-" * 20)
+    try:
+        input_file = InputFile(
+            input_dir if input_dir is not None else file_path.parent, file_path
+        )
+    except OSError as e:
+        log.warning(f'Skipping {file_path}: {e}')
+        return
+    try:
+        with tempfile.TemporaryDirectory(prefix='ocrmypdf-watcher-') as tmpdir:
+            snapshot = Path(tmpdir) / f'input{file_path.suffix}'
+            _ocr_input_file(
+                input_file=input_file,
+                snapshot=snapshot,
+                archive_dir=archive_dir,
+                output_dir=output_dir,
+                ocrmypdf_kwargs=ocrmypdf_kwargs,
+                on_success_delete=on_success_delete,
+                on_success_archive=on_success_archive,
+                poll_new_file_seconds=poll_new_file_seconds,
+                retries_loading_file=retries_loading_file,
+                output_dir_year_month=output_dir_year_month,
+            )
+    finally:
+        input_file.close()
+
+
+def _ocr_input_file(
+    *,
+    input_file: InputFile,
+    snapshot: Path,
+    archive_dir: Path,
+    output_dir: Path,
+    ocrmypdf_kwargs: dict[str, Any],
+    on_success_delete: bool,
+    on_success_archive: bool,
+    poll_new_file_seconds: int,
+    retries_loading_file: int,
+    output_dir_year_month: bool,
+):
+    file_path = input_file.path
     log.info(f'New file: {file_path}. Waiting until fully written...')
-    if not wait_for_file_ready(file_path, poll_new_file_seconds, retries_loading_file):
+    if not wait_for_file_ready(
+        input_file, snapshot, poll_new_file_seconds, retries_loading_file
+    ):
         log.info(f"Gave up waiting for {file_path} to become ready")
         return
+    output_path = get_output_path(output_dir, file_path.name, output_dir_year_month)
     log.info(f'Attempting to OCRmyPDF to: {output_path}')
 
     log.debug(
@@ -114,19 +236,23 @@ def execute_ocrmypdf(
         f'kwargs: {ocrmypdf_kwargs}'
     )
     exit_code = ocrmypdf.ocr(
-        input_file=file_path,
+        input_file=snapshot,
         output_file=output_path,
         **ocrmypdf_kwargs,
     )
     if exit_code == 0:
-        if on_success_delete:
-            log.info(f'OCR is done. Deleting: {file_path}')
-            file_path.unlink()
-        elif on_success_archive:
-            log.info(f'OCR is done. Archiving {file_path.name} to {archive_dir}')
-            shutil.move(file_path, f'{archive_dir}/{file_path.name}')
-        else:
-            log.info('OCR is done')
+        try:
+            if on_success_delete:
+                log.info(f'OCR is done. Deleting: {file_path}')
+                input_file.unlink()
+            elif on_success_archive:
+                log.info(f'OCR is done. Archiving {file_path.name} to {archive_dir}')
+                input_file.verify()
+                shutil.move(file_path, f'{archive_dir}/{file_path.name}')
+            else:
+                log.info('OCR is done')
+        except PermissionError as e:
+            log.warning(f'Leaving {file_path} in place: {e}')
     else:
         log.info('OCR is done')
 
@@ -139,6 +265,7 @@ class HandleObserverEvent(PatternMatchingEventHandler):
         ignore_directories=False,
         case_sensitive=False,
         settings={},
+        input_dir: Path | None = None,
     ):
         super().__init__(
             patterns=patterns,
@@ -147,10 +274,15 @@ class HandleObserverEvent(PatternMatchingEventHandler):
             case_sensitive=case_sensitive,
         )
         self._settings = settings
+        self._input_dir = input_dir
 
     def on_any_event(self, event):
         if event.event_type in ['created']:
-            execute_ocrmypdf(file_path=Path(event.src_path), **self._settings)
+            execute_ocrmypdf(
+                file_path=Path(os.path.abspath(event.src_path)),
+                input_dir=self._input_dir,
+                **self._settings,
+            )
 
 
 @app.command()
@@ -304,6 +436,7 @@ def main(
         sys.exit(1)
 
     handler = HandleObserverEvent(
+        input_dir=input_dir,
         patterns=patterns.split(','),
         settings={
             'archive_dir': archive_dir,

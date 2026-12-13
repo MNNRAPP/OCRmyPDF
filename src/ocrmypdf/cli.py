@@ -73,8 +73,12 @@ class ArgumentParser(argparse.ArgumentParser):
         When set, the parser will not call sys.exit() on error. OCRmyPDF was originally
         a command line program, but now it has an API. The API works by synthesizing
         command line arguments.
+
+        API callers supply values that may come from untrusted users, so argument
+        files (``@file``) are never expanded in API mode.
         """
         self._api_mode = True
+        self.fromfile_prefix_chars = None
 
     def error(self, message):
         """Override the default argparse error behavior."""

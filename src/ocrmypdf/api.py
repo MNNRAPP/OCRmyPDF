@@ -175,7 +175,11 @@ def configure_logging(
 def _kwargs_to_cmdline(
     *, defer_kwargs: set[str], **kwargs
 ) -> tuple[list[str | bytes], dict[str, str | bytes]]:
-    """Convert kwargs to command line arguments."""
+    """Convert kwargs to command line arguments.
+
+    Each option and its value are emitted as a single ``--option=value`` argument
+    so that a value can never be interpreted as another option.
+    """
     cmdline: list[str | bytes] = []
     deferred = {}
     for arg, val in kwargs.items():
@@ -197,18 +201,12 @@ def _kwargs_to_cmdline(
 
         if is_iterable_notstr(val):
             for elem in val:
-                cmdline.append(f"--{cmd_style_arg}")
-                cmdline.append(elem)
+                cmdline.append(f"--{cmd_style_arg}={os.fsdecode(elem)}")
             continue
 
         # We have a parameter
-        cmdline.append(f"--{cmd_style_arg}")
-        if isinstance(val, int | float):
-            cmdline.append(str(val))
-        elif isinstance(val, str):
-            cmdline.append(val)
-        elif isinstance(val, Path):
-            cmdline.append(str(val))
+        if isinstance(val, int | float | str | Path):
+            cmdline.append(f"--{cmd_style_arg}={val}")
         else:
             raise TypeError(f"{arg}: {val} ({type(val)})")
     return cmdline, deferred
@@ -235,6 +233,10 @@ def create_options(
         defer_kwargs={'progress_bar', 'plugins', 'parser', 'input_file', 'output_file'},
         **kwargs,
     )
+    if 'sidecar' in kwargs and isinstance(kwargs['sidecar'], BinaryIO | IOBase):
+        cmdline.append('--sidecar=stream://sidecar')
+    # Positional arguments follow '--' so that a path cannot be read as an option
+    cmdline.append('--')
     if isinstance(input_file, BinaryIO | IOBase):
         cmdline.append('stream://input_file')
     else:
@@ -243,9 +245,6 @@ def create_options(
         cmdline.append('stream://output_file')
     else:
         cmdline.append(os.fspath(output_file))
-    if 'sidecar' in kwargs and isinstance(kwargs['sidecar'], BinaryIO | IOBase):
-        cmdline.append('--sidecar')
-        cmdline.append('stream://sidecar')
 
     parser.enable_api_mode()
     options = parser.parse_args(cmdline)
@@ -497,6 +496,7 @@ def _pdf_to_hocr(  # noqa: D417
             defer_kwargs={'input_pdf', 'output_folder', 'plugins'},
             **create_options_kwargs,
         )
+        cmdline.append('--')
         cmdline.append(str(input_pdf))
         cmdline.append(str(output_folder))
         parser.enable_api_mode()
@@ -563,6 +563,7 @@ def _hocr_to_ocr_pdf(  # noqa: D417
             defer_kwargs={'work_folder', 'output_file', 'plugins'},
             **create_options_kwargs,
         )
+        cmdline.append('--')
         cmdline.append(str(work_folder))
         cmdline.append(str(output_file))
         parser.enable_api_mode()
